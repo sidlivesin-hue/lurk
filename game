@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lurk: real-world hide and seek</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#0f1918;--ink:#e8efe6;--mute:#93a39c;--card:#172725;--line:#2a3f3b;--hider:#ffb703;--hunter:#ff5a67;--btn:#ffb703;--btntx:#13201e}
+@media (prefers-color-scheme:light){:root{--bg:#eef1e8;--ink:#13201e;--mute:#566660;--card:#fbfcf7;--line:#cfd8cb;--hider:#d98a00;--hunter:#c62f3b;--btn:#13201e;--btntx:#fbfcf7}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 Georgia,serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:440px;margin:0 auto;padding:14px 16px 28px}
+h1{font:700 34px/1 "Trebuchet MS",system-ui,sans-serif;margin:10px 0 4px}
+p{margin:0 0 12px;color:var(--mute)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
+input{font:inherit;width:100%;padding:11px;border:2px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);margin-bottom:10px}
+.row{display:flex;gap:10px}
+.mode{flex:1;font:inherit;text-align:left;color:var(--ink);background:var(--bg);border:2px solid var(--line);border-radius:10px;padding:10px;cursor:pointer}
+.mode b{display:block;font-family:system-ui,sans-serif}.mode small{color:var(--mute)}
+.mode[aria-pressed="true"]{border-color:var(--hider)}
+button.go{font:700 17px system-ui,sans-serif;width:100%;padding:13px;border:0;border-radius:12px;background:var(--btn);color:var(--btntx);cursor:pointer;margin-bottom:10px}
+button.alt{background:transparent;color:var(--ink);border:2px solid var(--line)}
+.code{font:700 30px "Courier New",monospace;letter-spacing:5px}
+.sec{display:none}ul{list-style:none;margin:0;padding:0}li{padding:6px 0;border-bottom:1px solid var(--line)}
+.hud{display:flex;justify-content:space-between;font:600 15px system-ui,sans-serif;margin-bottom:8px}
+#map{height:62vh;border-radius:14px;border:1px solid var(--line)}
+#msg{min-height:22px;font:15px system-ui,sans-serif;margin:8px 0}
+#end{display:none;text-align:center}#end h2{font:700 26px system-ui,sans-serif;margin:0 0 6px}
+.note{font-size:13px}
+.tri{width:0;height:0;border-left:9px solid transparent;border-right:9px solid transparent;border-bottom:16px solid var(--hunter)}
+</style>
+</head>
+<body>
+<main>
+<section id="home" class="sec">
+<h1>Lurk</h1>
+<p>Real-world hide and seek. Hiders move around a shrinking zone while hunters ping their positions. Allow location when asked.</p>
+<div class="card">
+<input id="nm" maxlength="10" placeholder="Your name" aria-label="Your name">
+<button class="go" id="create">Create a game</button>
+<input id="cd" maxlength="4" placeholder="Game code, like ABCD" aria-label="Game code" style="text-transform:uppercase">
+<button class="go alt" id="join">Join game</button>
+</div>
+<p id="status" class="note">Starting…</p>
+</section>
+<section id="room" class="sec">
+<div class="card"><p style="margin:0">Friends join with this code</p><div class="code" id="rcode"></div></div>
+<div class="card"><p style="margin-bottom:6px">Players</p><ul id="plist"></ul></div>
+<div class="card" id="hostbox"><div class="row">
+<button class="mode" data-m="classic" aria-pressed="true"><b>Classic</b><small>Tagged hiders are out</small></button>
+<button class="mode" data-m="infection" aria-pressed="false"><b>Infection</b><small>Tagged hiders turn hunter</small></button></div>
+<p class="note" style="margin:10px 0 0">The play zone is centered where the host stands when starting.</p></div>
+<button class="go" id="start">Start game</button>
+<p id="wait" class="note"></p>
+<button class="go alt" id="leave">Leave</button>
+</section>
+<section id="game" class="sec">
+<div class="hud"><span id="role"></span><span id="free"></span><span id="time"></span></div>
+<div id="map"></div>
+<div id="msg"></div>
+<div class="card" id="end"><h2 id="endt"></h2><button class="go" id="again">New round</button><button class="go alt" id="leave2">Leave</button></div>
+</section>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script type="module">
+// 1) Paste your Firebase web app settings here (see README).
+const CFG={apiKey:"PASTE",authDomain:"PASTE",projectId:"PASTE",appId:"PASTE"};
+
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {getAuth,signInAnonymously} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {getFirestore,doc,collection,setDoc,updateDoc,deleteDoc,getDoc,onSnapshot} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+const GAME_S=15*60,PING_S=60,PING_SHOW=5,TAG_M=20,RADAR_M=50,R0=300,R1=100;
+const $=i=>document.getElementById(i);
+const show=id=>["home","room","game"].forEach(s=>$(s).style.display=s===id?"block":"none");
+const msg=t=>$("msg").textContent=t;
+show("home");
+if(CFG.apiKey==="PASTE"){$("status").textContent="Setup needed: paste your Firebase settings into index.html (see README).";throw new Error("no config")}
+if(location.hash.length>1)$("cd").value=location.hash.slice(1,5).toUpperCase();
+
+let db,uid,code,gref,pcol,pref,unG,unP,watch,tickT,G=null,P={},mode="classic",isHost=false,begun=false,role="hider",out=false,here=null,map,zone,layer,done=false;
+const name=()=>($("nm").value||"").trim().slice(0,10)||"Player";
+const hav=(a,b)=>{const R=6371000,r=x=>x*Math.PI/180,dl=r(b[0]-a[0]),dg=r(b[1]-a[1]);
+const h=Math.sin(dl/2)**2+Math.cos(r(a[0]))*Math.cos(r(b[0]))*Math.sin(dg/2)**2;return 2*R*Math.asin(Math.sqrt(h))};
+const err=e=>msg("Problem: "+(e&&e.message?e.message:"try again"));
+
+try{const app=initializeApp(CFG);db=getFirestore(app);uid=(await signInAnonymously(getAuth(app))).user.uid;$("status").textContent="Ready."}
+catch(e){$("status").textContent="Could not connect: "+e.message}
+
+function locate(){return new Promise((res,rej)=>navigator.geolocation?navigator.geolocation.getCurrentPosition(p=>{here=[p.coords.latitude,p.coords.longitude];res()},()=>rej(new Error("Allow location for this site, then try again.")),{enableHighAccuracy:true,timeout:15000}):rej(new Error("This browser has no location.")))}
+
+async function enter(host){
+isHost=host;begun=false;done=false;G=null;P={};
+gref=doc(db,"games",code);pcol=collection(db,"games",code,"players");pref=doc(db,"games",code,"players",uid);
+$("rcode").textContent=code;show("room");
+await setDoc(pref,{name:name(),role:"hider",out:false},{merge:true});
+unG=onSnapshot(gref,onG,err);unP=onSnapshot(pcol,onP,err);
+watch=navigator.geolocation.watchPosition(p=>{here=[p.coords.latitude,p.coords.longitude];
+if(G&&G.state==="playing")updateDoc(pref,{lat:here[0],lng:here[1]}).catch(()=>{});checkTag()},()=>{},{enableHighAccuracy:true,maximumAge:2000})}
+$("create").onclick=async()=>{try{await locate();
+code=Array.from({length:4},()=>"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.floor(Math.random()*32)]).join("");
+await setDoc(doc(db,"games",code),{host:uid,state:"lobby",mode:"classic"});await enter(true)}catch(e){$("status").textContent=e.message}};
+$("join").onclick=async()=>{try{await locate();const c=($("cd").value||"").trim().toUpperCase();
+if(c.length<4){$("status").textContent="Enter the 4-letter code.";return}
+if(!(await getDoc(doc(db,"games",c))).exists()){$("status").textContent="No game with that code.";return}
+code=c;await enter(false)}catch(e){$("status").textContent=e.message}};
+function leave(){unG&&unG();unP&&unP();clearInterval(tickT);navigator.geolocation.clearWatch(watch);pref&&deleteDoc(pref).catch(()=>{});
+if(map){map.remove();map=null}G=null;P={};begun=false;show("home")}
+$("leave").onclick=leave;$("leave2").onclick=leave;
+document.querySelectorAll(".mode").forEach(b=>b.onclick=()=>{if(!isHost)return;mode=b.dataset.m;updateDoc(gref,{mode}).catch(err)});
+$("start").onclick=async()=>{const ids=Object.keys(P);
+if(ids.length<2){$("wait").textContent="You need at least 2 players.";return}
+if(!here){$("wait").textContent="Waiting for your location.";return}
+const pool=ids.slice(),hs=[];for(let n=Math.max(1,Math.floor(ids.length/4));n>0;n--)hs.push(pool.splice(Math.floor(Math.random()*pool.length),1)[0]);
+updateDoc(gref,{state:"playing",ids,hunters:hs,lat:here[0],lng:here[1],startAt:Date.now()+10000,mode}).catch(err)};
+$("again").onclick=()=>updateDoc(gref,{state:"lobby"}).catch(err);
+function onG(s){
+if(!s.exists()){if(!isHost){leave();$("status").textContent="That game ended."}return}
+G=s.data();mode=G.mode||"classic";
+document.querySelectorAll(".mode").forEach(x=>x.setAttribute("aria-pressed",x.dataset.m===mode));
+if(G.state==="playing"&&!begun){begun=true;begin()}
+else if(G.state==="lobby"&&begun){begun=false;clearInterval(tickT);if(map){map.remove();map=null}updateDoc(pref,{role:"hider",out:false}).catch(()=>{});show("room")}
+room()}
+function onP(s){P={};s.docs.forEach(d=>P[d.id]=d.data());room()}
+function room(){const l=$("plist");l.textContent="";
+Object.keys(P).forEach(id=>{const li=document.createElement("li");li.textContent=P[id].name+(id===uid?" (you)":"")+(G&&G.host===id?" · host":"");l.appendChild(li)});
+$("hostbox").style.display=$("start").style.display=isHost?"block":"none";
+$("wait").textContent=isHost?"":"Waiting for the host to start."}
+function begin(){
+role=G.hunters.includes(uid)?"hunter":"hider";out=false;done=false;
+updateDoc(pref,{role,out:false}).catch(()=>{});
+$("end").style.display="none";show("game");
+if(map)map.remove();
+map=L.map("map",{zoomControl:true}).setView([G.lat,G.lng],17);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,attribution:"© OpenStreetMap"}).addTo(map);
+zone=L.circle([G.lat,G.lng],{radius:R0,color:"#ff5a67",weight:2,fillOpacity:.1}).addTo(map);
+layer=L.layerGroup().addTo(map);
+msg("Get ready. Stay inside the red circle.");
+clearInterval(tickT);tickT=setInterval(tick,1000);setTimeout(()=>map.invalidateSize(),200)}
+const T=()=>(Date.now()-G.startAt)/1000;
+const rad=t=>R0-(R0-R1)*Math.min(Math.max(t,0)/GAME_S,1);
+const roleOf=id=>(id===uid?role:(P[id]&&P[id].role))||(G.hunters.includes(id)?"hunter":"hider");
+const posOf=id=>id===uid?here:(P[id]&&P[id].lat!=null?[P[id].lat,P[id].lng]:null);
+const isOut=id=>id===uid?out:(P[id]&&P[id].out===true);
+function checkTag(){
+if(!G||G.state!=="playing"||role!=="hider"||out||T()<0||!here)return;
+for(const id of G.ids){if(id===uid||roleOf(id)!=="hunter"||isOut(id))continue;const p=posOf(id);
+if(p&&hav(here,p)<TAG_M){if(G.mode==="infection"){role="hunter";updateDoc(pref,{role}).catch(()=>{});msg("You were tagged. You are a hunter now.")}
+else{out=true;updateDoc(pref,{out:true}).catch(()=>{});msg("You were tagged. You are out.")}return}}}
+function tick(){
+if(!G||G.state!=="playing")return;
+const t=T(),c=[G.lat,G.lng],R=rad(t);zone.setRadius(R);checkTag();
+const left=G.ids.filter(id=>roleOf(id)==="hider"&&!isOut(id)).length;
+$("role").textContent=out?"Out":role==="hider"?"Hider":"Hunter";$("free").textContent="Hiders left: "+left;
+$("time").textContent=t<0?"Start in "+Math.ceil(-t):Math.max(0,Math.ceil(GAME_S-t))+"s";
+const ping=t>=PING_S&&t%PING_S<PING_SHOW;
+layer.clearLayers();
+for(const id of G.ids){const p=posOf(id);if(!p||(id!==uid&&isOut(id)))continue;
+const r=roleOf(id);let seen=id===uid;
+if(!seen){const outside=hav(c,p)>R;
+seen=r==="hider"?(role!=="hunter"||ping||outside):(role==="hunter"||ping||(here&&hav(here,p)<RADAR_M))}
+if(!seen)continue;
+const m=r==="hunter"?L.marker(p,{icon:L.divIcon({className:"",html:'<div class="tri"></div>',iconSize:[18,16]})}):L.circleMarker(p,{radius:id===uid?10:7,color:id===uid?"#fff":"#b36b00",fillColor:"#ffb703",fillOpacity:1,weight:2});
+if(id!==uid&&P[id])m.bindTooltip(P[id].name,{permanent:true,direction:"top"});m.addTo(layer)}
+if(here&&hav(c,here)>R&&!out)msg("You are outside the zone. Hunters can see you.");
+if(!done&&t>=0&&(t>=GAME_S||(left===0&&t>5))){done=true;
+$("endt").textContent=left===0?"Hunters win":"Hiders win";$("end").style.display="block";$("again").style.display=isHost?"block":"none"}}
+</script>
+</body>
+</html>
